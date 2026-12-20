@@ -261,6 +261,10 @@ pub struct Snapshot {
     pub language: String,
     /// What "same as Windows" means on this PC.
     pub system_language: String,
+    /// Fork: camera inventory and manual ranges reported by the companion app.
+    pub companion_caps: Option<serde_json::Value>,
+    /// Fork: last manual settings the companion app reported as applied.
+    pub companion_status: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq)]
@@ -332,6 +336,8 @@ enum Event {
     Zoom(f32),
     /// A Wi-Fi phone came back under another serial.
     Serial { old: String, new: String },
+    /// Fork: one JSON line from the companion app (capabilities or applied manual settings).
+    Companion(String),
 }
 
 /// Per-phone facts fetched once per connection.
@@ -475,6 +481,8 @@ struct State {
     usb_vendor: Option<UsbPhoneBrand>,
     notice: Option<Notice>,
     last_sent: Option<Snapshot>,
+    companion_caps: Option<serde_json::Value>,
+    companion_status: Option<serde_json::Value>,
 }
 
 struct DeviceWatch {
@@ -638,6 +646,8 @@ impl Controller {
                 usb_vendor: None,
                 notice: None,
                 last_sent: None,
+                companion_caps: None,
+                companion_status: None,
             }),
             preview: Arc::new(PreviewSlot::default()),
             meter,
@@ -670,6 +680,7 @@ impl Controller {
                         Event::Status(status) => c.on_pipeline_status(generation, status),
                         Event::Zoom(z) => c.on_zoom(generation, z),
                         Event::Serial { old, new } => c.on_serial_change(generation, &old, &new),
+                        Event::Companion(line) => c.on_companion_message(generation, &line),
                     }
                 }
             })
@@ -914,6 +925,8 @@ impl Controller {
             mica: self.mica,
             language: i18n::resolve(st.settings.language.as_deref(), &self.system_locale).into(),
             system_language: i18n::resolve(None, &self.system_locale).into(),
+            companion_caps: st.companion_caps.clone(),
+            companion_status: st.companion_status.clone(),
         }
     }
 
@@ -1139,7 +1152,9 @@ impl Controller {
         let audio_tx = self.status_tx.clone();
         let forgotten = self.forgotten.clone();
         let (serial, expected_hw) = st.picked_target(&self.forgotten.lock().unwrap());
-        let mic = st.mic_on.then(|| {
+        let companion = st.settings.companion;
+        let companion_tx = self.status_tx.clone();
+        let mic = (st.mic_on && !companion).then(|| {
             st.mic_status = AudioStatus::Starting;
             PipelineMic {
                 source: st.settings.mic_source,
@@ -1149,6 +1164,8 @@ impl Controller {
                 }),
             }
         });
+        st.companion_caps = None;
+        st.companion_status = None;
         let config = PipelineConfig {
             adb,
             server_file,
@@ -1172,6 +1189,11 @@ impl Controller {
                 let _ = serial_tx.send((generation, Event::Serial { old: old.into(), new: new.into() }));
             })),
             wanted: Some(Arc::new(move |serial| !forgotten.lock().unwrap().contains(serial))),
+            companion,
+            companion_physical_id: st.settings.companion_physical_id.clone(),
+            on_companion: Some(Arc::new(move |line| {
+                let _ = companion_tx.send((generation, Event::Companion(line)));
+            })),
         };
         st.status = Some(Status::WaitingForDevice);
         st.pipeline_camera = vcam.is_some();
@@ -1386,6 +1408,31 @@ impl Controller {
             self.notify_on_demand();
         }
         Ok(())
+    }
+
+    /// Fork: stores a JSON line from the companion app (capabilities or applied settings).
+    fn on_companion_message(&self, generation: u64, line: &str) {
+        let Ok(value) = serde_json::from_str::<serde_json::Value>(line) else { return };
+        let mut st = self.state.lock().unwrap();
+        if generation != st.generation {
+            return;
+        }
+        match value.get("type").and_then(|t| t.as_str()) {
+            Some("caps") => st.companion_caps = Some(value),
+            Some("status") => st.companion_status = Some(value),
+            _ => return,
+        }
+        self.publish(&mut st);
+    }
+
+    /// Fork: sends one JSON command (manual controls) to the companion app.
+    pub fn companion_command(&self, json: serde_json::Value) -> Result<(), String> {
+        let st = self.state.lock().unwrap();
+        let pipeline = st.camera_pipeline().ok_or("camera is off")?;
+        if !st.settings.companion {
+            return Err("companion mode is off".into());
+        }
+        pipeline.send_companion(&json.to_string()).map_err(|e| e.to_string())
     }
 
     pub fn set_torch(&self, on: bool) -> Result<(), String> {
@@ -2363,6 +2410,8 @@ fn camera_stream_changed(
         || old.codec != new.codec
         || (old.vcam_width, old.vcam_height) != (new.vcam_width, new.vcam_height)
         || old.fps != new.fps
+        || old.companion != new.companion
+        || old.companion_physical_id != new.companion_physical_id
 }
 
 fn settings_with_patch(
@@ -2374,7 +2423,10 @@ fn settings_with_patch(
     for (key, value) in patch {
         fields[key] = value.clone();
     }
-    let new = serde_json::from_value::<Settings>(fields).map_err(|e| e.to_string())?.sanitized();
+    let mut new = serde_json::from_value::<Settings>(fields).map_err(|e| e.to_string())?.sanitized();
+    if new.camera_id != current.camera_id && !patch.contains_key("companionPhysicalId") {
+        new.companion_physical_id = None;
+    }
     if new.mic_gain != current.mic_gain {
         bus.set_gain(new.mic_gain);
     }
@@ -3881,6 +3933,24 @@ pub(super) mod tests {
         assert!(pull() > before * 2.0);
     }
 
+    #[test]
+    fn camera_change_clears_stale_physical_sensor_unless_the_patch_selects_one() {
+        let bus = AudioBus::new(MeterSlot::new());
+        let current = Settings {
+            camera_id: Some("0".into()),
+            companion_physical_id: Some("2".into()),
+            ..Settings::default()
+        };
+        let patch = json!({"cameraId": "1"});
+        let changed = settings_with_patch(&current, patch.as_object().unwrap(), &bus).unwrap();
+        assert_eq!(changed.camera_id.as_deref(), Some("1"));
+        assert_eq!(changed.companion_physical_id, None);
+
+        let patch = json!({"cameraId": "1", "companionPhysicalId": "3"});
+        let selected = settings_with_patch(&current, patch.as_object().unwrap(), &bus).unwrap();
+        assert_eq!(selected.companion_physical_id.as_deref(), Some("3"));
+    }
+
     fn device(serial: &str, state: &str) -> Device {
         Device { serial: serial.into(), state: state.into(), model: Some("M".into()), transport_id: None }
     }
@@ -3895,6 +3965,8 @@ pub(super) mod tests {
             preview_generation: 0,
             mic_on: false,
             mic: test_state(Settings::default()).mic_view(),
+            companion_caps: None,
+            companion_status: None,
             status: None,
             device: None,
             cameras: Vec::new(),
@@ -3961,6 +4033,8 @@ pub(super) mod tests {
         assert!(!camera_stream_changed(&auto, &auto, None, None));
         let h265 = Settings { codec: Codec::H265, ..auto.clone() };
         assert!(camera_stream_changed(&auto, &h265, None, None));
+        let physical = Settings { companion_physical_id: Some("2".into()), ..auto.clone() };
+        assert!(camera_stream_changed(&auto, &physical, None, None));
     }
 
     #[test]
@@ -4308,6 +4382,8 @@ pub(super) mod tests {
             pipeline: None,
             generation: 0,
             running_camera: None,
+            companion_caps: None,
+            companion_status: None,
             status: None,
             last_stream_serial: None,
             last_stream_hw: None,

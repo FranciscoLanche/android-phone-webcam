@@ -136,6 +136,14 @@ pub struct Settings {
     pub forgotten_wifi: Vec<String>,
     /// Write a detailed log to a file for bug reports (see `crate::diag`).
     pub detailed_log: bool,
+    /// Fork: stream through the Plugcam Companion Android app over USB instead of scrcpy-server.
+    /// It adds Camera2 manual controls (ISO, exposure, focus, white balance) and a lens picker
+    /// driven by the app. Requires the companion APK installed on the phone.
+    #[serde(default)]
+    pub companion: bool,
+    /// Physical Camera2 sensor selected inside a logical multi-camera device.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub companion_physical_id: Option<String>,
 }
 
 fn default_mic_gain() -> u16 {
@@ -212,6 +220,8 @@ impl Default for Settings {
             wifi_phones: Vec::new(),
             forgotten_wifi: Vec::new(),
             detailed_log: false,
+            companion: false,
+            companion_physical_id: None,
         }
     }
 }

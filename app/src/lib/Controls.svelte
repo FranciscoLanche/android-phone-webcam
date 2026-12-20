@@ -36,6 +36,7 @@
   import Toggle from "./Toggle.svelte";
   import ColorControls from "./ColorControls.svelte";
   import CropControls from "./CropControls.svelte";
+  import ProControls from "./ProControls.svelte";
 
   let {
     snap,
@@ -561,6 +562,10 @@
         onchange={(v) => api.setTorch(v)} />
     </div>
   </section>
+
+  {#if s.companion}
+    <ProControls {snap} />
+  {/if}
 
   <section class="section">
     <h2>{t("sec.picture")}</h2>

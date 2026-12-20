@@ -18,6 +18,9 @@ use super::zoom;
 use crate::adb::{Adb, AdbError};
 use crate::resources;
 
+/// Fork: companion Android app started instead of scrcpy-server when `companion` is set.
+pub const COMPANION_PACKAGE: &str = "com.sibo.plugcam";
+pub const COMPANION_ACTIVITY: &str = "com.sibo.plugcam/.MainActivity";
 /// The server refuses to run for any other client version. Bump only together with a
 /// protocol review (docs/SPEC.md 1.4).
 pub const SERVER_VERSION: &str = "4.1";
@@ -333,8 +336,19 @@ pub fn server_file() -> Result<PathBuf, ServerError> {
     Ok(path)
 }
 
-/// Pushes and starts the server, then connects the requested sockets.
-pub fn start(adb: &Adb, serial: &str, server: &Path, config: &SessionConfig) -> Result<Session, ServerError> {
+/// Pushes and starts the server, then connects the requested sockets. With `companion`, starts
+/// the Plugcam Companion Android app instead and speaks the same handshake to it.
+pub fn start(
+    adb: &Adb,
+    serial: &str,
+    server: &Path,
+    config: &SessionConfig,
+    companion: bool,
+    companion_physical_id: Option<&str>,
+) -> Result<Session, ServerError> {
+    if companion {
+        return start_companion(adb, serial, config, companion_physical_id);
+    }
     let mut args = config.server_args()?;
     kill_stale_servers(adb, serial);
     adb.push(serial, server, DEVICE_SERVER_PATH)?;
@@ -400,6 +414,63 @@ struct ConnectedSockets {
     audio: Option<TcpStream>,
     audio_header: Option<AudioHeader>,
     control: Option<TcpStream>,
+}
+
+/// Fork: starts the companion app on the phone and accepts its two sockets (video, control).
+/// The app connects to `localabstract:plugcam_<scid>` (tunneled with `adb reverse`), sends the
+/// device name and codec id, then the same packets scrcpy-server sends. No scrcpy-server is
+/// pushed: the app is installed once (`adb install`) and launched per session.
+fn start_companion(
+    adb: &Adb,
+    serial: &str,
+    config: &SessionConfig,
+    physical_id: Option<&str>,
+) -> Result<Session, ServerError> {
+    let camera = config.camera.as_ref().ok_or_else(|| ServerError::Exited(": companion mode needs a camera".into()))?;
+    // A previous session keeps the camera busy; the app exits by itself when its sockets close,
+    // but a killed desktop can leave it streaming.
+    let _ = adb.shell(serial, &format!("am force-stop {COMPANION_PACKAGE}"));
+    let scid = random_scid();
+    let socket = format!("localabstract:plugcam_{scid:08x}");
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
+    let port = listener.local_addr()?.port();
+    adb.reverse(serial, &socket, &format!("tcp:{port}"))?;
+
+    let (width, height) = camera.size.unwrap_or((1920, 1080));
+    let bitrate = camera.bit_rate.unwrap_or(8_000_000);
+    let camera_id = camera.camera_id.clone().unwrap_or_else(|| "0".into());
+    let camera_id = shell_quote(&camera_id);
+    let physical = physical_id.map(|id| format!(" --es physical_id {}", shell_quote(id))).unwrap_or_default();
+    let cmd = format!(
+        "am start -n {COMPANION_ACTIVITY} --es scid {scid:08x} --es camera_id {camera_id}{physical} --ei width {width} --ei height {height} --ei fps {} --ei bitrate {bitrate} --es codec {}",
+        camera.fps,
+        camera.codec.as_str()
+    );
+    let mut cmdline = adb.command(Some(serial));
+    cmdline.args(["shell", &cmd]).stdout(Stdio::piped()).stderr(Stdio::piped());
+    log::debug!("starting companion: {cmdline:?}");
+    let mut child = cmdline.spawn()?;
+    let log = capture_output(&mut child);
+
+    let count = config.socket_count();
+    // `am start` exits as soon as the activity is launched, so its exit is not a failure.
+    let sockets = accept_reverse(&listener, count, &log, || None);
+    let _ = adb.reverse_remove(serial, &socket);
+    let sockets = sockets.and_then(|sockets| read_handshake(sockets, config, &log));
+    let ConnectedSockets { device_name, video, audio, audio_header, control } = match sockets {
+        Ok(s) => s,
+        Err(e) => {
+            let _ = adb.shell(serial, &format!("am force-stop {COMPANION_PACKAGE}"));
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(e);
+        }
+    };
+    Ok(Session { device_name, codec: camera.codec, video, audio, audio_header, control, log, child })
+}
+
+fn shell_quote(value: &str) -> String {
+    format!("'{}'", value.replace('\'', "'\\''"))
 }
 
 fn read_handshake(sockets: Vec<TcpStream>, config: &SessionConfig, log: &ServerLog) -> Result<ConnectedSockets, ServerError> {
@@ -585,6 +656,12 @@ fn hex(bytes: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn companion_shell_arguments_quote_camera_ids() {
+        assert_eq!(shell_quote("0; echo unsafe"), "'0; echo unsafe'");
+        assert_eq!(shell_quote("0'1"), "'0'\\''1'");
+    }
     use std::io::Write;
 
     #[test]

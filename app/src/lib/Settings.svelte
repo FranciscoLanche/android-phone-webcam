@@ -250,6 +250,12 @@
           checked={s.allowHighSpeed}
           onchange={(v) => api.updateSettings({ allowHighSpeed: v })} />
       {/if}
+      <Toggle
+        id="set-companion"
+        label={t("set.companion")}
+        hint={t("set.companion.hint")}
+        checked={s.companion}
+        onchange={(v) => api.updateSettings({ companion: v })} />
       {#if win11}
         <Toggle
           id="set-win11"

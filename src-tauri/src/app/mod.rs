@@ -192,6 +192,7 @@ pub fn run() {
             set_torch,
             zoom,
             set_zoom,
+            companion_command,
             dismiss_notice,
             show_hidden_lenses,
             subscribe_preview,
@@ -383,6 +384,12 @@ fn zoom(c: Ctl, zoom_in: bool) -> Result<(), String> {
 #[tauri::command]
 fn set_zoom(c: Ctl, value: f32) -> Result<(), String> {
     c.set_zoom(value)
+}
+
+/// Fork: sends one JSON command to the companion app (manual ISO, exposure, focus, white balance).
+#[tauri::command]
+fn companion_command(c: Ctl, json: serde_json::Value) -> Result<(), String> {
+    c.companion_command(json)
 }
 
 #[tauri::command]

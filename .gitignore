@@ -10,6 +10,8 @@ vcam/**/Release/
 vcam/**/Debug/
 vcam/dist/
 /dist/
+companion/.gradle/
+companion/**/build/
 src-tauri/gen/
 # Staged by scripts/stage-resources.ps1 for the installer
 src-tauri/resources/*.exe

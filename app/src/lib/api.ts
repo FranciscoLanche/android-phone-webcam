@@ -46,6 +46,10 @@ export interface Settings {
   phoneName?: string | null;
   /** Write a detailed log to a file for bug reports. */
   detailedLog: boolean;
+  /** Fork: stream through the Plugcam Companion Android app over USB (Camera2 manual controls). */
+  companion: boolean;
+  /** Physical sensor selected inside a logical multi-camera device, if any. */
+  companionPhysicalId?: string | null;
 }
 
 /** Picture adjustments made on the PC, each from -100 to 100. */
@@ -286,6 +290,58 @@ export interface Snapshot {
   language: string;
   /** What "same as the system" resolves to. */
   systemLanguage: string;
+  /** Fork: camera inventory and manual ranges reported by the companion app. */
+  companionCaps: CompanionCaps | null;
+  /** Fork: last manual settings the companion app reported as applied. */
+  companionStatus: CompanionStatus | null;
+}
+
+/** One lens as the companion app reports it. */
+export interface CompanionLens {
+  id: string;
+  cameraId: string;
+  physicalId: string | null;
+  facing: string;
+  focal: number;
+  aperture: number;
+  sensorWidth: number;
+  sensorHeight: number;
+  ois: boolean;
+  raw: boolean;
+  manual: boolean;
+  isoMin: number;
+  isoMax: number;
+  exposureMinNs: number;
+  exposureMaxNs: number;
+  maxFocusDiopters: number;
+  maxZoom: number;
+  hasFlash: boolean;
+  af: boolean;
+}
+
+/** Fork: capabilities JSON from the companion app. */
+export interface CompanionCaps {
+  type: "caps";
+  device: string;
+  android: string;
+  active: string;
+  cameras: CompanionLens[];
+}
+
+/** Fork: manual settings JSON the companion app reports as applied. */
+export interface CompanionStatus {
+  type: "status";
+  cameraId: string;
+  manual: boolean;
+  iso: number;
+  exposureNs: number;
+  focusDiopters: number;
+  wb: string;
+  zoom: number;
+  torch: boolean;
+  width: number;
+  height: number;
+  fps: number;
 }
 
 export const getState = () => invoke<Snapshot>("get_state");
@@ -301,6 +357,8 @@ export const setCropPreview = (active: boolean) => invoke<void>("set_crop_previe
 export const setTorch = (on: boolean) => invoke<void>("set_torch", { on });
 export const zoom = (zoomIn: boolean) => invoke<void>("zoom", { zoomIn });
 export const setZoom = (value: number) => invoke<void>("set_zoom", { value });
+/** Fork: sends one JSON command to the companion app (manual ISO, exposure, focus, white balance). */
+export const companionCommand = (json: Record<string, unknown>) => invoke<void>("companion_command", { json });
 export const dismissNotice = () => invoke<void>("dismiss_notice");
 export const showHiddenLenses = () => invoke<void>("show_hidden_lenses");
 export const REPO_URL = "https://github.com/Qwinty/plugcam";

@@ -134,6 +134,12 @@ pub struct PipelineConfig {
     /// Whether a phone may still be used; `false` for one the user forgot, so it is neither
     /// picked nor connected again.
     pub wanted: Option<Wanted>,
+    /// Fork: stream through the Plugcam Companion Android app (Camera2 manual controls).
+    pub companion: bool,
+    /// Camera2 physical sensor to route the Companion output through.
+    pub companion_physical_id: Option<String>,
+    /// Fork: every JSON line the companion app sends on the control socket (caps, status).
+    pub on_companion: Option<Arc<dyn Fn(String) + Send + Sync>>,
 }
 
 pub type OnSerial = Arc<dyn Fn(&str, &str) + Send + Sync>;
@@ -315,6 +321,18 @@ impl Pipeline {
         }
     }
 
+    /// Fork: sends one JSON command line to the companion app on the control socket.
+    pub fn send_companion(&self, json: &str) -> io::Result<()> {
+        match self.shared.control.lock().unwrap().as_mut() {
+            Some(s) => {
+                s.write_all(json.as_bytes())?;
+                s.write_all(b"\n")?;
+                s.flush()
+            }
+            None => Err(io::Error::new(io::ErrorKind::NotConnected, "no phone is streaming")),
+        }
+    }
+
     /// The virtual camera and preview show a neutral slate while on; the phone keeps streaming
     /// and decoding so the picture is back with the next frame.
     pub fn set_video_paused(&self, on: bool) {
@@ -462,9 +480,14 @@ fn run(config: PipelineConfig, vcam: Option<&PauseVcam<VirtualCamera>>, shared: 
         if let Some(camera) = &mut camera {
             camera.codec = requested_codec;
         }
-        if wifi && let Some(camera) = &mut camera {
+        // Fork (low latency): a 1 s key frame interval on every link, not only Wi-Fi, so a
+        // catch-up skip or a dropped frame recovers within a second. Only the Wi-Fi bit rate
+        // policy stays Wi-Fi-only.
+        if let Some(camera) = &mut camera {
             camera.key_frame_interval = Some(WIFI_KEY_FRAME_INTERVAL);
-            camera.bit_rate = Some(wifi_rate.current);
+            if wifi {
+                camera.bit_rate = Some(wifi_rate.current);
+            }
         }
         let bitrate = camera.as_ref().and_then(|camera| camera.bit_rate).unwrap_or_default();
         let capture = SessionConfig { camera, mic: config.mic.as_ref().map(|mic| mic.source) };
@@ -472,7 +495,14 @@ fn run(config: PipelineConfig, vcam: Option<&PauseVcam<VirtualCamera>>, shared: 
         status(Status::Connecting { serial: serial.clone() });
         let started = Instant::now();
         let mut progress = SessionProgress { serial: &serial, delivered: false, vcam_gate: &mut vcam_gate };
-        let result = match server::start(&config.adb, &serial, &config.server_file, &capture) {
+        let result = match server::start(
+            &config.adb,
+            &serial,
+            &config.server_file,
+            &capture,
+            config.companion,
+            config.companion_physical_id.as_deref(),
+        ) {
             Ok(session) => {
                 if let Some(on_zoom) = &config.on_zoom {
                     let on_zoom = on_zoom.clone();
@@ -922,6 +952,26 @@ fn stream_session(
     }
     let mic = config.mic.as_ref();
     let audio = mic.zip(session.audio.as_ref());
+    if config.companion
+        && let (Some(control), Some(on_message)) = (session.control.as_ref(), config.on_companion.clone())
+    {
+        // The companion app reports its capabilities and the applied manual settings as JSON lines.
+        let reader = control.try_clone().map_err(|e| e.to_string())?;
+        std::thread::Builder::new()
+            .name("companion-control".into())
+            .spawn(move || {
+                let mut reader = BufReader::new(reader);
+                let mut line = String::new();
+                loop {
+                    line.clear();
+                    match reader.read_line(&mut line) {
+                        Ok(0) | Err(_) => break,
+                        Ok(_) => on_message(line.trim().to_string()),
+                    }
+                }
+            })
+            .map_err(|e| e.to_string())?;
+    }
     let Some(video) = video else {
         let (mic, socket) = audio.expect("an audio-only session has a raw PCM socket");
         return read_audio_socket(socket, mic, link, &shared.stop, || {
@@ -1244,7 +1294,8 @@ fn stream_video(
     let mut period_busy = Duration::ZERO;
     let mut frame_error = None;
     let mut stall_timeout_set = false;
-    let mut catch_up = link.wifi.then(CatchUp::default);
+    // Fork (low latency): catch-up lag skipping runs on USB too, not only over Wi-Fi.
+    let mut catch_up = Some(CatchUp::default());
     let mut audio_sync = config.mic.as_ref().filter(|_| session.audio.is_some()).map(|mic| (&mic.bus, LagMeter::default()));
     let VideoOutput { vcam, converter } = output;
     let mut preview = PreviewDelivery {
