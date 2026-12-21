@@ -111,10 +111,9 @@ class CameraStreamer(
         format.setInteger(MediaFormat.KEY_BITRATE_MODE, MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_CBR)
         format.setInteger(MediaFormat.KEY_PRIORITY, 0)
         format.setLong(MediaFormat.KEY_REPEAT_PREVIOUS_FRAME_AFTER, 1_000_000L / fpsRange.upper * 5)
-        if (mime == MediaFormat.MIMETYPE_VIDEO_AVC) {
-            format.setInteger(MediaFormat.KEY_PROFILE, MediaCodecInfo.CodecProfileLevel.AVCProfileBaseline)
-            format.setInteger(MediaFormat.KEY_LEVEL, MediaCodecInfo.CodecProfileLevel.AVCLevel42)
-        }
+        // Match the stock scrcpy-server encoder: no explicit profile or level, so the
+        // device picks its fast default (High on the realme). Forcing Baseline produced
+        // much larger frames that the Windows decoder handled ~5x slower.
         val enc = MediaCodec.createEncoderByType(mime)
         enc.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
         inputSurface = enc.createInputSurface()
