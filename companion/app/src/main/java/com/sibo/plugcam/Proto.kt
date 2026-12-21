@@ -10,7 +10,7 @@ object Proto {
     const val CODEC_H264: Int = 0x68323634 // "h264"
     const val CODEC_H265: Int = 0x68323635 // "h265"
 
-    private const val FLAG_SESSION: Long = 1L shl 63
+    private const val FLAG_SESSION: Int = 0x80000000.toInt()
     private const val FLAG_CONFIG: Long = 1L shl 62
     private const val FLAG_KEY_FRAME: Long = 1L shl 61
     private const val PTS_MASK: Long = FLAG_KEY_FRAME - 1
@@ -30,9 +30,9 @@ object Proto {
         writeU32(out, codecId(codec))
     }
 
-    /** 12-byte session packet: flags (0x80000000) + width + height. */
+    /** 12-byte session packet: 4-byte flags (0x80000000) + width + height, as scrcpy writes it. */
     fun writeSession(out: OutputStream, width: Int, height: Int) {
-        writeU64(out, FLAG_SESSION)
+        writeU32(out, FLAG_SESSION)
         writeU32(out, width)
         writeU32(out, height)
     }

@@ -1418,8 +1418,27 @@ impl Controller {
             return;
         }
         match value.get("type").and_then(|t| t.as_str()) {
-            Some("caps") => st.companion_caps = Some(value),
-            Some("status") => st.companion_status = Some(value),
+            Some("caps") => {
+                let active = value.get("active").and_then(|a| a.as_str()).unwrap_or_default();
+                let max = value
+                    .get("cameras")
+                    .and_then(|c| c.as_array())
+                    .and_then(|list| list.iter().find(|c| c.get("id").and_then(|i| i.as_str()) == Some(active)))
+                    .and_then(|c| c.get("maxZoom"))
+                    .and_then(|m| m.as_f64())
+                    .unwrap_or(1.0) as f32;
+                st.zoom_range = (max > 1.0).then_some((1.0, max));
+                st.companion_caps = Some(value);
+            }
+            Some("status") => {
+                if let Some(z) = value.get("zoom").and_then(|z| z.as_f64()) {
+                    st.zoom = z as f32;
+                }
+                if let Some(t) = value.get("torch").and_then(|t| t.as_bool()) {
+                    st.torch = t;
+                }
+                st.companion_status = Some(value);
+            }
             _ => return,
         }
         self.publish(&mut st);
@@ -1446,11 +1465,33 @@ impl Controller {
 
     /// One zoom step in or out.
     pub fn zoom(&self, zoom_in: bool) -> Result<(), String> {
+        {
+            let st = self.state.lock().unwrap();
+            if st.settings.companion {
+                let pipeline = st.camera_pipeline().ok_or("camera is off")?;
+                let (lo, hi) = st.zoom_range.unwrap_or((1.0, 10.0));
+                let target = (if zoom_in { st.zoom * 1.1 } else { st.zoom / 1.1 }).clamp(lo, hi);
+                return pipeline
+                    .send_companion(&serde_json::json!({"cmd": "zoom", "ratio": target}).to_string())
+                    .map_err(|e| e.to_string());
+            }
+        }
         self.zoom_by(|step| if zoom_in { step + 1 } else { step - 1 })
     }
 
     /// Zooms to `target` (e.g. 2.0) by sending as many steps as the phone needs to get there.
     pub fn set_zoom(&self, target: f32) -> Result<(), String> {
+        {
+            let st = self.state.lock().unwrap();
+            if st.settings.companion {
+                let pipeline = st.camera_pipeline().ok_or("camera is off")?;
+                let (lo, hi) = st.zoom_range.unwrap_or((1.0, 10.0));
+                let ratio = target.clamp(lo, hi);
+                return pipeline
+                    .send_companion(&serde_json::json!({"cmd": "zoom", "ratio": ratio}).to_string())
+                    .map_err(|e| e.to_string());
+            }
+        }
         self.zoom_by(|_| zoom::step_of(target))
     }
 

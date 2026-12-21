@@ -269,7 +269,9 @@ class CameraStreamer(
                 setCameraKey(b, CaptureRequest.SCALER_CROP_REGION, Rect(left, top, left + width, top + height))
             }
         }
-        if (physicalId != null) {
+        if (hasFlash) {
+            // The camera is open, so setTorchMode() is refused with CAMERA_IN_USE;
+            // the torch has to be driven from the repeating request instead.
             setCameraKey(b, CaptureRequest.FLASH_MODE, if (torch) CaptureRequest.FLASH_MODE_TORCH else CaptureRequest.FLASH_MODE_OFF)
         }
     }
@@ -324,6 +326,7 @@ class CameraStreamer(
                 wbMode = "auto"
                 wbGains = null
                 zoomRatio = 1f
+                torch = false
                 reapply()
             }
         }
@@ -336,18 +339,8 @@ class CameraStreamer(
 
     fun setTorch(on: Boolean) {
         if (!hasFlash) return
-        if (physicalId != null) {
-            torch = on
-            reapply()
-            return
-        }
-        try {
-            manager.setTorchMode(cameraId, on)
-            torch = on
-            emitStatus()
-        } catch (e: Exception) {
-            Log.w(TAG, "torch: ${e.message}")
-        }
+        torch = on
+        reapply()
     }
 
     fun emitStatus() {

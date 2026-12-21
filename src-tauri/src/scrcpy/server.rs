@@ -427,9 +427,18 @@ fn start_companion(
     physical_id: Option<&str>,
 ) -> Result<Session, ServerError> {
     let camera = config.camera.as_ref().ok_or_else(|| ServerError::Exited(": companion mode needs a camera".into()))?;
+    // A leftover scrcpy-server from a killed Plugcam would hold the camera.
+    kill_stale_servers(adb, serial);
     // A previous session keeps the camera busy; the app exits by itself when its sockets close,
     // but a killed desktop can leave it streaming.
     let _ = adb.shell(serial, &format!("am force-stop {COMPANION_PACKAGE}"));
+    if let Ok(path) = adb.shell(serial, &format!("pm path {COMPANION_PACKAGE}")) {
+        if !path.contains("package:") {
+            return Err(ServerError::Exited(format!(
+                ": {COMPANION_PACKAGE} is not installed (adb install companion/app/build/outputs/apk/debug/app-debug.apk)"
+            )));
+        }
+    }
     let scid = random_scid();
     let socket = format!("localabstract:plugcam_{scid:08x}");
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
